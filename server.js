@@ -6,6 +6,10 @@ const cors = require('cors');
 const app = express();
 app.use(cors());
 
+app.get('/', (req, res) => {
+  res.send('Eyüp Baba Arena Sunucusu Aktif!');
+});
+
 const server = http.createServer(app);
 const io = new Server(server, {
   cors: {
@@ -16,111 +20,107 @@ const io = new Server(server, {
 
 const rooms = new Map();
 
-app.get('/', (req, res) => {
-  res.send('ARENA Socket Server calisiyor.');
-});
-
 io.on('connection', (socket) => {
-  socket.on('create-room', ({ roomCode, roomData, player }) => {
-    const code = (roomCode || Math.random().toString(36).substring(2, 7)).toUpperCase();
-    const room = {
-      code,
-      hostId: socket.id,
-      settings: roomData || { mode: '3v3', map: 'classic', isPublic: true },
-      players: [
-        {
-          id: socket.id,
-          name: player?.name || 'Oyuncu',
-          team: player?.team || 'red',
-          posRole: player?.posRole || 'AUTO',
-          avatar: player?.avatar || '1'
-        }
-      ]
-    };
-    rooms.set(code, room);
-    socket.join(code);
-    socket.emit('room-joined', room);
-    io.emit('public-rooms-update', getPublicRooms());
+  socket.on('get_rooms', () => {
+    const publicList = [];
+    rooms.forEach((r) => {
+      if (r.isPublic) {
+        publicList.push({
+          code: r.code,
+          title: r.title,
+          hasPassword: !!r.password,
+          players: r.members.length,
+          maxPlayers: r.maxPlayers,
+          mapId: r.mapId
+        });
+      }
+    });
+    socket.emit('rooms_list', publicList);
   });
 
-  socket.on('join-room', ({ roomCode, player }) => {
-    const code = (roomCode || '').trim().toUpperCase();
+  socket.on('create_room', (roomData) => {
+    if (!roomData || !roomData.code) return;
+    socket.join(roomData.code);
+    socket.data.roomCode = roomData.code;
+    rooms.set(roomData.code, {
+      ...roomData,
+      hostSocketId: socket.id,
+      members: roomData.members || []
+    });
+    io.emit('rooms_list', Array.from(rooms.values()).filter(r => r.isPublic));
+  });
+
+  socket.on('join_room', (payload) => {
+    if (!payload || !payload.roomCode) return;
+    const code = payload.roomCode.toUpperCase();
     const room = rooms.get(code);
+
     if (!room) {
-      socket.emit('room-error', 'Bu kodla acik bir oda bulunamadi.');
+      socket.emit('join_error', { message: 'Bu koda sahip aktif bir oda bulunamadı!' });
+      return;
+    }
+    if (room.password && room.password !== payload.password) {
+      socket.emit('join_error', { message: 'Hatalı oda şifresi!' });
       return;
     }
 
-    const newPlayer = {
-      id: socket.id,
-      name: player?.name || 'Misafir',
-      team: player?.team || 'blue',
-      posRole: player?.posRole || 'AUTO',
-      avatar: player?.avatar || '2'
-    };
-
-    room.players = room.players.filter((p) => p.id !== socket.id);
-    room.players.push(newPlayer);
     socket.join(code);
+    socket.data.roomCode = code;
 
-    io.to(code).emit('room-updated', room);
-    socket.emit('room-joined', room);
-    io.emit('public-rooms-update', getPublicRooms());
-  });
+    socket.emit('join_accepted', {
+      code: room.code,
+      title: room.title,
+      locked: room.locked,
+      timeLimitMin: room.timeLimitMin,
+      scoreLimit: room.scoreLimit,
+      mapId: room.mapId,
+      isMatchActive: room.isMatchActive,
+      members: room.members
+    });
 
-  socket.on('player-input', ({ roomCode, input, state }) => {
-    if (!roomCode) return;
-    socket.to(roomCode).emit('remote-player-state', {
-      playerId: socket.id,
-      input,
-      state
+    socket.to(code).emit('room_sync', {
+      type: 'LOBBY_JOIN_REQ',
+      roomCode: code,
+      senderTab: payload.senderTab,
+      socketId: socket.id,
+      name: payload.name,
+      avatar: payload.avatar,
+      role: payload.role
     });
   });
 
-  socket.on('chat-message', ({ roomCode, sender, text }) => {
-    if (!roomCode || !text) return;
-    io.to(roomCode).emit('chat-message', {
-      sender,
-      text,
-      time: Date.now()
-    });
+  socket.on('room_sync', (msg) => {
+    if (!msg || !msg.roomCode) return;
+    const room = rooms.get(msg.roomCode);
+    if (room && msg.type === 'LOBBY_STATE_SYNC') {
+      room.title = msg.title;
+      room.locked = msg.locked;
+      room.timeLimitMin = msg.timeLimitMin;
+      room.scoreLimit = msg.scoreLimit;
+      room.mapId = msg.mapId;
+      room.isMatchActive = msg.isMatchActive;
+      room.members = msg.members;
+    }
+    socket.to(msg.roomCode).emit('room_sync', msg);
+  });
+
+  socket.on('chat_message', (msg) => {
+    if (!msg || !msg.roomCode) return;
+    socket.to(msg.roomCode).emit('chat_message', msg);
   });
 
   socket.on('disconnect', () => {
-    for (const [code, room] of rooms.entries()) {
-      const beforeCount = room.players.length;
-      room.players = room.players.filter((p) => p.id !== socket.id);
-      if (room.players.length !== beforeCount) {
-        if (room.players.length === 0) {
-          rooms.delete(code);
-        } else {
-          if (room.hostId === socket.id) {
-            room.hostId = room.players[0].id;
-          }
-          io.to(code).emit('room-updated', room);
-        }
-        io.emit('public-rooms-update', getPublicRooms());
-      }
+    const code = socket.data.roomCode;
+    if (!code || !rooms.has(code)) return;
+    const room = rooms.get(code);
+    if (room.hostSocketId === socket.id) {
+      rooms.delete(code);
+      io.to(code).emit('room_closed');
     }
   });
 });
 
-function getPublicRooms() {
-  const list = [];
-  for (const room of rooms.values()) {
-    if (room.settings?.isPublic !== false) {
-      list.push({
-        code: room.code,
-        mode: room.settings?.mode || '3v3',
-        map: room.settings?.map || 'classic',
-        playerCount: room.players.length
-      });
-    }
-  }
-  return list;
-}
-
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => {
-  console.log(`Server listening on port ${PORT}`);
+  console.log(`Sunucu ${PORT} portunda çalışıyor`);
 });
